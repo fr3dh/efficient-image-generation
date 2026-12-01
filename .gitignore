@@ -221,3 +221,29 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Model weights and checkpoints
+models/
+checkpoints/
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.onnx
+
+# Generated images and experimental results
+outputs/
+results/
+
+# Hugging Face cache
+.cache/
+
+# Weights & Biases
+wandb/
+
+# macOS
+.DS_Store
+
+# Windows
+Thumbs.db
+Desktop.ini
