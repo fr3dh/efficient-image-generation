@@ -8,3 +8,9 @@ protobuf
 safetensors
 huggingface_hub
 pillow
+streamlit>=1.39
+pytest
+scipy
+matplotlib
+lpips
+tabulate

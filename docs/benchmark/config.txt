@@ -1,0 +1,10 @@
+prompts=data/prompts.csv
+out=outputs/benchmark (copied to docs/benchmark)
+limit=None
+size=1024
+steps=28
+guidance=4.5
+seed=1000
+max_span=6
+q_loc=0.7
+q_seg=0.9

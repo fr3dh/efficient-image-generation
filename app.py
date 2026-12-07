@@ -1,10 +1,12 @@
 from dataclasses import dataclass
 from html import escape
-from io import BytesIO
 
 import streamlit as st
 
+from metrics import ClipScorer
 from prompt_enhance import enhance_prompt
+from real_sampler import ReALConfig
+from sd3_backend import PromptEncoder, SD3Generator
 
 
 @dataclass(frozen=True)
@@ -12,12 +14,13 @@ class Pipeline:
     name: str
     description: str
     uses_enhancement: bool
+    uses_real: bool
 
 
 PIPELINES = (
-    Pipeline("Baseline", "Original prompt · Standard sampler", False),
-    Pipeline("Prompt enhancement", "Enhanced prompt · Standard sampler", True),
-    Pipeline("Enhancement + ReAL", "Enhanced prompt · ReAL sampler", True),
+    Pipeline("Baseline", "Original prompt · Euler sampler", False, False),
+    Pipeline("Prompt enhancement", "Enhanced prompt · Euler sampler", True, False),
+    Pipeline("Enhancement + ReAL", "Enhanced prompt · ReAL sampler", True, True),
 )
 EXAMPLE_PROMPT = "A red mug to the left of a blue notebook."
 
@@ -56,14 +59,11 @@ PAGE_STYLE = """
     background: #111624;
     color: #f5f7ff;
 }
-.stApp [data-testid="stFileUploaderDropzone"],
 .stApp [data-testid="stExpander"] details {
     background: #111624;
     color: #f5f7ff;
     border-radius: 12px;
 }
-.stApp [data-testid="stFileUploaderDropzone"] span,
-.stApp [data-testid="stFileUploaderDropzone"] small,
 .stApp [data-testid="stExpander"] summary,
 .stApp [data-testid="stMarkdownContainer"] strong { color: #e4eaff; }
 .stApp button[kind="secondary"], .stApp [data-testid="stNumberInput"] button {
@@ -100,6 +100,23 @@ PAGE_STYLE = """
 """
 
 
+@st.cache_resource(show_spinner="Loading text encoders on the CPU (one-time, ~30 s)…")
+def load_encoder() -> PromptEncoder:
+    return PromptEncoder()
+
+
+@st.cache_resource(show_spinner="Loading SD3.5 transformer and VAE on the GPU (one-time)…")
+def load_generator() -> SD3Generator:
+    generator = SD3Generator()
+    generator.warmup()
+    return generator
+
+
+@st.cache_resource(show_spinner="Loading CLIP ViT-L/14 for scoring (one-time)…")
+def load_clip() -> ClipScorer:
+    return ClipScorer()
+
+
 def render_prompt(prompt: str) -> None:
     st.markdown(
         f'<div class="prompt-copy">{escape(prompt)}</div>',
@@ -107,28 +124,48 @@ def render_prompt(prompt: str) -> None:
     )
 
 
-def render_pipeline(pipeline: Pipeline, position: int, run: dict) -> None:
+def render_pipeline(pipeline: Pipeline, run: dict, result: dict) -> None:
     st.subheader(pipeline.name)
     st.caption(pipeline.description)
-    uploaded = st.file_uploader(
-        f"{pipeline.name} image",
-        type=["png", "jpg", "jpeg", "webp"],
-        key=f"image-{run['id']}-{position}",
-        label_visibility="collapsed",
-    )
-    if uploaded is None:
-        st.caption("Upload a generated image to preview it here.")
-    else:
-        st.image(BytesIO(uploaded.getvalue()))
+    st.image(result["image"])
 
     with st.expander("Prompt used"):
         render_prompt(run["enhanced"] if pipeline.uses_enhancement else run["original"])
 
+    baseline = run["results"][0]["latency"]
+    speedup = baseline / result["latency"]
     st.markdown(
         "| CLIP similarity | Latency (s) | Model evaluations |\n"
         "| :--- | :--- | :--- |\n"
-        "| — | — | — |"
+        f"| {result['clip']:.2f} | {result['latency']:.1f} ({speedup:.1f}×) | {result['nfe']} |"
     )
+
+
+def generate_all(original: str, enhanced: str, settings: dict) -> list[dict]:
+    encoder = load_encoder()
+    generator = load_generator()
+    clip = load_clip()
+    real = ReALConfig(settings["max_span"], settings["q_loc"], settings["q_seg"])
+
+    with st.status("Generating comparison…", expanded=True) as status:
+        st.write("Encoding prompts (CPU)…")
+        embeds = {original: encoder(original)}
+        if enhanced not in embeds:
+            embeds[enhanced] = encoder(enhanced)
+
+        results = []
+        for pipeline in PIPELINES:
+            st.write(f"Running {pipeline.name}…")
+            prompt = enhanced if pipeline.uses_enhancement else original
+            g = generator.generate(
+                embeds[prompt], seed=settings["seed"], size=settings["size"],
+                steps=settings["steps"], guidance=settings["guidance"],
+                real=real if pipeline.uses_real else None,
+            )
+            results.append({"image": g.image, "nfe": g.nfe, "latency": g.latency_s,
+                            "clip": clip(g.image, original)})
+        status.update(label="Comparison ready", state="complete", expanded=False)
+    return results
 
 
 def main() -> None:
@@ -136,43 +173,52 @@ def main() -> None:
     st.markdown(PAGE_STYLE, unsafe_allow_html=True)
     st.title("Accurate and Efficient Image Generation")
     st.caption(
-        "Compare three pipelines using the same seed and image size. "
-        "Upload outputs to preview the comparison before model integration."
+        "Compare three pipelines with SD3.5 Medium using the same seed and image size. "
+        "Latency covers sampling and VAE decoding; prompt encoding is shared and excluded. "
+        "CLIPScore (ViT-L/14) is always measured against the original prompt."
     )
 
     with st.sidebar:
         st.header("Generation settings")
-        seed = st.number_input("Seed", min_value=0, max_value=2**32 - 1, value=42)
-        size = st.selectbox("Image size", [512, 768, 1024], index=1)
-        st.caption("These settings are recorded for the comparison preview.")
+        settings = {
+            "seed": int(st.number_input("Seed", min_value=0, max_value=2**32 - 1, value=42)),
+            "size": st.selectbox("Image size", [512, 768, 1024], index=2),
+            "steps": int(st.number_input("Sampling steps", min_value=4, max_value=60, value=28)),
+            "guidance": st.slider("Guidance scale", 1.0, 10.0, 4.5, 0.5),
+        }
+        st.header("ReAL settings")
+        settings["max_span"] = st.slider("Max segment length K", 3, 12, 6)
+        settings["q_loc"] = st.slider("Local gate q_loc", 0.1, 1.5, 0.70, 0.05)
+        settings["q_seg"] = st.slider("Segment gate q_seg", 0.1, 3.0, 0.90, 0.05)
+        st.caption("Lower thresholds skip fewer steps (slower, closer to Euler).")
 
     with st.form("prompt"):
         prompt = st.text_area("Original prompt", value=EXAMPLE_PROMPT, height=120)
-        submitted = st.form_submit_button("Prepare comparison", type="primary")
+        submitted = st.form_submit_button("Generate comparison", type="primary")
 
     if submitted:
         original = prompt.strip()
         if original:
-            previous = st.session_state.get("comparison")
+            enhanced = enhance_prompt(original)
             st.session_state.comparison = {
-                "id": previous["id"] + 1 if previous else 0,
                 "original": original,
-                "enhanced": enhance_prompt(original),
-                "seed": seed,
-                "size": size,
+                "enhanced": enhanced,
+                **settings,
+                "results": generate_all(original, enhanced, settings),
             }
         else:
-            st.warning("Enter a prompt to prepare a comparison.")
+            st.warning("Enter a prompt to generate a comparison.")
 
     run = st.session_state.get("comparison")
     if run is None:
         return
 
     st.markdown('<hr class="comparison-divider">', unsafe_allow_html=True)
-    st.subheader("Prepared comparison")
+    st.subheader("Comparison")
     st.caption(
-        f"Seed {run['seed']} · {run['size']} × {run['size']} · "
-        "CLIP reference: original prompt"
+        f"Seed {run['seed']} · {run['size']} × {run['size']} · {run['steps']} steps · "
+        f"guidance {run['guidance']} · ReAL K={run['max_span']}, q_loc={run['q_loc']}, "
+        f"q_seg={run['q_seg']} · CLIP reference: original prompt"
     )
     with st.container(key="prompt-preview"):
         original_column, enhanced_column = st.columns(2)
@@ -186,7 +232,7 @@ def main() -> None:
     for position, (column, pipeline) in enumerate(zip(st.columns(3), PIPELINES)):
         with column:
             with st.container(key=f"pipeline-{position}"):
-                render_pipeline(pipeline, position, run)
+                render_pipeline(pipeline, run, run["results"][position])
 
 
 if __name__ == "__main__":
